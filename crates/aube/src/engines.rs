@@ -28,6 +28,7 @@ use aube_store::{PackageIndex, Store};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// The one field of a dependency's `package.json` the engines check reads.
 const ENGINES_FIELD: aube_manifest::TopLevelFields = aube_manifest::TopLevelFields(&["engines"]);
@@ -112,6 +113,10 @@ pub fn effective_node_version(override_: Option<&str>) -> Option<String> {
     resolve_node_version(None)
 }
 
+type NodeVersionProbe = fn(&Path) -> Option<String>;
+
+pub(crate) static HOST_NODE_VERSION_PROBE: OnceLock<NodeVersionProbe> = OnceLock::new();
+
 /// Probe `program --version`, memoized **per program path** — spawning is
 /// cheap individually but this is hit once per install and again by later
 /// callers in the same process (workspace installs, `aube add` chaining
@@ -139,15 +144,8 @@ fn probe_node_version(program: &std::path::Path) -> Option<String> {
         .or_default()
         .clone();
     slot.get_or_init(|| {
-        let output = std::process::Command::new(program)
-            .arg("--version")
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let s = String::from_utf8(output.stdout).ok()?;
-        Some(s.trim().trim_start_matches('v').to_string())
+        let probe = HOST_NODE_VERSION_PROBE.get().copied().unwrap_or(probe_node);
+        probe(program).map(|output| output.trim().trim_start_matches('v').to_string())
     })
     .clone()
 }
@@ -169,6 +167,18 @@ pub fn prewarm_node_version(override_: Option<&str>) {
         .spawn(move || {
             probe_node_version(&program);
         });
+}
+
+fn probe_node(program: &Path) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if output.status.success() {
+        String::from_utf8(output.stdout).ok()
+    } else {
+        None
+    }
 }
 
 /// Test whether `version` satisfies `range`. A version or range we can't
